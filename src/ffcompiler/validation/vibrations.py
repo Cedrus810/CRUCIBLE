@@ -37,6 +37,16 @@ def _forces_at(context: openmm.Context, positions_nm: np.ndarray) -> np.ndarray:
     return np.asarray(forces, dtype=np.float64).ravel()
 
 
+def _energy_at(context: openmm.Context, positions_nm: np.ndarray) -> float:
+    """势能（kJ/mol）。"""
+    context.setPositions(
+        [openmm.Vec3(*p) for p in positions_nm] * unit.nanometer
+    )
+    return float(context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(
+        unit.kilojoule_per_mole
+    ))
+
+
 def ff_hessian(
     ir: ForceFieldIR,
     positions_nm: np.ndarray,

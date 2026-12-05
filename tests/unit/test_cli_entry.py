@@ -164,3 +164,56 @@ def test_run_passes_every_attribute_derive_torsions_reads(tmp_path, monkeypatch)
     missing = sorted(a for a in needed if not hasattr(seen["args"], a))
     assert missing == [], f"run 没传这些 derive-torsions 参数：{missing}"
     assert seen["args"].reference == "auto"
+
+
+def test_run_alternate_rounds_passes_every_attribute(tmp_path, monkeypatch):
+    """MVP-9 §D：`run --alternate-rounds N` 给 alternate 的 Namespace 必须含 _do_alternate 及其
+    共用 helper（_global_fit_inputs、_load_ir_positions）读取的全部 args.X；默认 0 时不调用。"""
+    import inspect
+    import re
+    from types import SimpleNamespace
+
+    from ffcompiler import cli
+    from ffcompiler.importers import from_amber
+    from ffcompiler.ir import coords as ir_coords
+    from ffcompiler.ir import io as ir_io
+
+    needed = set()
+    for fn in (cli._do_alternate, cli._global_fit_inputs, cli._load_ir_positions):
+        needed |= set(re.findall(r"\bargs\.(\w+)", inspect.getsource(fn)))
+    mdir = FIXTURES / "ethanol"
+    ir, pos = from_amber(mdir / "ethanol.prmtop", mdir / "ethanol.inpcrd", mdir / "ethanol.sdf")
+
+    def fake_entry(sdf, workdir, **kwargs):
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(ir=ir, positions_nm=pos, ambertools_version="test")
+
+    def passthrough(args):
+        out = Path(args.outdir)
+        out.mkdir(parents=True, exist_ok=True)
+        ir_io.to_json(ir_io.from_json(args.ir_in), out / "ir.json")
+        ir_coords.to_json(ir_coords.from_json(args.coords_in), out / "coords.json")
+        return 0
+
+    seen = {}
+
+    def fake_alternate(args):
+        seen["args"] = args
+        return passthrough(args)
+
+    monkeypatch.setattr("ffcompiler.typing.gaff2.run_entry", fake_entry)
+    monkeypatch.setattr(cli, "_do_derive_bonded", passthrough)
+    monkeypatch.setattr(cli, "_do_assign_charges", passthrough)
+    monkeypatch.setattr(cli, "_do_derive_torsions", passthrough)
+    monkeypatch.setattr(cli, "_do_alternate", fake_alternate)
+    assert cli.main([str(ETHANOL_SDF), "--preset", "fast", "--charge", "entry", "--output", "openmm",
+                     "--workdir", str(tmp_path / "w0")]) == 0
+    assert "args" not in seen
+    assert cli.main([str(ETHANOL_SDF), "--preset", "fast", "--charge", "entry", "--output", "openmm",
+                     "--alternate-rounds", "2", "--workdir", str(tmp_path / "w")]) == 0
+    missing = sorted(a for a in needed if not hasattr(seen["args"], a))
+    assert missing == [], f"run 没传这些 alternate 参数：{missing}"
+    assert seen["args"].max_rounds == 2 and seen["args"].charge_method == "keep"
+    assert seen["args"].scan_cache == tmp_path / "w" / "torsion" / "scans"
+    manifest = (tmp_path / "w" / "run_manifest.json").read_text()
+    assert '"step": "alternate"' in manifest

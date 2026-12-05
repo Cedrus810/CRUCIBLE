@@ -59,7 +59,9 @@ abstraction and one unit system (atomic units internally):
 - **DRIH** — redundant internal-coordinate diagonal, for rigid and special-chemistry fragments;
 - **global Hessian fit** (QMDFF-inspired) — all force constants fitted against the full
   Hessian with the fixed part (LJ + Coulomb + 1-4 + torsions) subtracted, a prior
-  regularization, and reported condition number, residuals and residual force at x₀;
+  regularization, and reported condition number, residuals and residual force at x₀.
+  `--joint-fit` also fits bounded equilibrium values q⁰ and matches the gradient at x₀
+  (MVP-8, opt-in);
 - **localhess** (experimental) — a local-compliance method, validated for internal
   consistency only (decision 0023; not a Gate criterion).
 
@@ -205,7 +207,16 @@ PYTHONPATH=src python -m ffcompiler.cli check-staleness --ir-in jobs/mol/b/ir.js
 
 `global-fit` exposes the QMDFF-style global Hessian fit (same Hessian options; `--prior`,
 `--alpha`); if any class hits the k = 0 bound it writes `ir_failed_lower_bound.json`,
-exports nothing and exits 1.
+exports nothing and exits 1. `--joint-fit` enables the MVP-8 equilibrium-geometry joint
+fit: bounded q⁰ variables plus gradient matching at x₀. Defaults are
+`--gradient-weight 4e4` (nm⁻²) and 0.01 nm / 3° bond/angle shift limits; the report adds
+before/after maximum force, frequency RMSE and optimised-geometry deviations. A
+non-converged fit writes `ir_failed_not_converged.json`, exports nothing and exits 1.
+Linear angles (>175°) are rejected by the joint fit. `--conformers C` (gfnff/gfn2 only) adds
+up to C − 1 ETKDG reference conformers optimised with the same provider (MVP-9) and writes
+`conformers_report.json` and `holdout_report.json`. `alternate` repeats charge → cached torsion
+refit → global-fit (default N = 3, `--eps-kj 1e-4`); without convergence it writes
+`ir_not_converged.json`, exports nothing and exits 1.
 
 From Python:
 
@@ -346,21 +357,22 @@ MVP-2 (MLP torsions), MVP-3 (charge providers) — G0–G3 pass on the current s
 proposal, training not approved), MVP-5 fallback scheduling (ladder in place, no
 uncertainty-driven dispatch).
 
-**Designed, not implemented** (design amendment 2026-10-25, decision 0024 — sections
-§3.1, §6.4.4–6.4.6, §10.4–10.5 of the design document):
+**Next-phase implementation status** (design amendment 2026-10-25, decision 0024;
+updated 2026-12-02):
 
-- **MVP-6 molecule entry** — SDF in, skeleton IR out: antechamber as the external GAFF2
-  typer (typing-only), GAFF2 library values as prior/fallback, no silent conformer
-  generation; unlocks the single-command CLI and presets (§17/§22).
-- **MVP-7 scan quality** — multi-start relaxed scans with per-grid-point branch
-  diagnosis; branches are diagnosis-only and never fitted; the nma 1-3 rescan is the
-  first application.
-- **MVP-8 equilibrium-geometry joint fit** — q⁰ as a fit variable plus gradient matching
-  (the interface reserved by §6.4.3-1), opt-in, bit-exact degeneracy to the current
-  global fit.
-- **MVP-9 multi-conformer joint fit + alternation** — same objective with C ≥ 1 and
-  shared q⁰, hold-out conformer validation, and the charge → torsions → global-fit
-  alternation with ε-tolerant completion criteria.
+- **MVP-6 molecule entry** — implemented: SDF in, skeleton IR out; single-command CLI and
+  presets are wired. Formal G4 Gate pending.
+- **MVP-7 scan quality** — core code implemented: multi-start relaxed scans and
+  per-grid-point branch diagnosis; branches are diagnosis-only and never fitted. The
+  formal nma 1-3 rescan is pending.
+- **MVP-8 equilibrium-geometry joint fit** — implemented (opt-in): q⁰ as a fit variable
+  plus gradient matching; bit-exact degeneracy to the default path, real ethanol GFN2
+  regression passed. Formal Gate pending.
+- **MVP-9 multi-conformer joint fit + alternation** — implemented (opt-in):
+  `global-fit --joint-fit --conformers C` (shared k and q⁰ over ETKDG reference conformers,
+  leave-one-out hold-out report), `alternate` / `run --alternate-rounds N` (charge → torsions →
+  global-fit until every term changes by ≤ ε) and `check-staleness --eps-kj`. C = 1 is
+  bit-identical to MVP-8. Formal Gate pending.
 - TorsionDrive is reserved for opt-in 2-D coupled scans; installing it into the
   production environment is an explicit pending decision.
 

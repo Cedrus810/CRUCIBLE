@@ -53,6 +53,7 @@ OpenMM ×4、sander ×2、GROMACS），G0 Gate 在 11 个分子 × 4 种几何�
 - **DRIH**——冗余内坐标对角元，适合刚性与特殊成键片段；
 - **全局 Hessian 拟合**（QMDFF 式）——扣除固定部分（LJ + Coulomb + 1-4 + 二面角）后，
   全部力常数对整张 Hessian 做拟合，带先验正则，报告条件数、残差与 x₀ 处残余力；
+  `--joint-fit` 额外把平衡值 q⁰ 作为有界变量并匹配 x₀ 处梯度（MVP-8，opt-in）；
 - **localhess**（实验性）——局部柔量方法，仅做了内部一致性验证（决策 0023；不进 Gate）。
 
 图对称等价项默认平均（`--no-symmetrize` 关闭）。非正力常数直接报错，不静默兜底。
@@ -179,6 +180,13 @@ PYTHONPATH=src python -m ffcompiler.cli check-staleness --ir-in jobs/mol/b/ir.js
 
 `global-fit` 暴露 QMDFF 式全局 Hessian 拟合（Hessian 选项相同；`--prior`、`--alpha`）；
 任一等价类撞到 k = 0 下界时写出 `ir_failed_lower_bound.json`、不导出、退出码 1。
+`--joint-fit` 启用 MVP-8 平衡几何联合拟合：q⁰ 作为有界变量，并匹配 x₀ 处梯度。
+默认 `--gradient-weight 4e4`（nm⁻²）、键长/键角偏移上限 0.01 nm/3°；报告联合前后
+最大力、频率 RMSE 和优化几何偏差。未收敛时写 `ir_failed_not_converged.json`、不导出、
+退出码 1。线性角（>175°）暂不支持联合拟合，会明确报错。`--conformers C`（仅 gfnff/gfn2）再加至多
+C − 1 个用同一 provider 优化的 ETKDG 参考构象（MVP-9），写 `conformers_report.json` 与
+`holdout_report.json`。`alternate` 重复 电荷 → 缓存重拟合二面角 → global-fit（默认 N = 3、
+`--eps-kj 1e-4`）；不收敛写 `ir_not_converged.json`、不导出、退出码 1。
 
 从 Python：
 
@@ -298,16 +306,18 @@ jobs/          正式运行（只跟踪 manifest/acceptance/report）
 **只有框架，研究未开始/未完成**：MVP-4 learned BCC（骨架 + 立项草案，训练未批准）、
 MVP-5 fallback 调度（阶梯已就位，无不确定度调度）。
 
-**已设计、未实现**（2026-10-25 设计增补，决策 0024——设计稿 §3.1、§6.4.4–6.4.6、§10.4–10.5）：
+**下一阶段实现状态**（2026-10-25 设计增补，决策 0024；2026-12-02 更新）：
 
-- **MVP-6 分子入口**——SDF 进、骨架 IR 出：antechamber 作外部 GAFF2 typer（只做 typing）、
-  GAFF2 库值作先验/兜底、不静默生成构象；解锁单命令 CLI 与 preset（§17/§22）。
-- **MVP-7 扫描质量**——多起点松弛扫描 + 逐格点分支诊断；分支只进诊断、不进拟合；nma 1-3
-  重扫是第一个应用。
-- **MVP-8 平衡几何联合拟合**——q⁰ 进拟合变量 + 梯度匹配（§6.4.3-1 预留接口），opt-in，
-  对现行全局拟合逐位退化。
-- **MVP-9 多构象联合拟合 + 交替收口**——同一目标函数 C ≥ 1、共享 q⁰、留出构象验证，以及
-  charge → torsions → global-fit 交替的 ε 容差完成判据。
+- **MVP-6 分子入口**——已实现：SDF 进、骨架 IR 出；单命令 CLI 与 preset 已接通。
+  正式 G4 Gate 待做。
+- **MVP-7 扫描质量**——核心代码已实现：多起点松弛扫描 + 逐格点分支诊断；分支只进诊断、
+  不进拟合。nma 1-3 正式重扫待做。
+- **MVP-8 平衡几何联合拟合**——已实现（opt-in）：q⁰ 进拟合变量 + 梯度匹配；默认路径逐位
+  退化，真实乙醇 GFN2 回归通过。正式 Gate 待做。
+- **MVP-9 多构象联合拟合 + 交替收口**——已实现（opt-in）：`global-fit --joint-fit --conformers C`
+  （ETKDG 参考构象共享 k 与 q⁰，留一留出报告）、`alternate` / `run --alternate-rounds N`
+  （charge → torsions → global-fit 直到逐项变化 ≤ ε）与 `check-staleness --eps-kj`。C = 1 与 MVP-8
+  逐位相同。正式 Gate 待做。
 - TorsionDrive 保留给二维耦合扫描的 opt-in；是否装进生产环境是待定的显式决策。
 
 **待做验证**：B4 二面角重拟合留出验证、真实 MACE 参考的正式外部组合验收（C5）、Level 3–4

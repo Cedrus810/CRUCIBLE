@@ -19,13 +19,29 @@
 项。快照存逐项数值（JSON 可往返），**不用 hash 判断**（计划 C3：hash 无法
 说明哪里变了，且对 key 顺序敏感）；字段相等用严格 ``==``（float 经
 ``repr`` 最短往返后逐位一致）。
+
+交替语境（MVP-9 §D，设计 §6.4.6；用户 2026-12-04 选"能量等效 1e-4 kJ/mol"）：
+``staleness(ir, eps_kj=ε)`` 只对交替协议会改的数值用能量等效判据，其余字段仍严格：
+
+- proper 二面角 V[1+cos(nφ−δ)]：随 φ 变化部分的最大变化 |V'e^{iδ'} − Ve^{iδ}| ≤ ε
+  （MLP 的 Fourier 拟合里 δ 是连续参数，不只 0/π，所以 V 与 δ 合在一起比；2026-12-04 实测
+  乙醇交替时小振幅项的 δ 会大幅跳动而能量几乎不变）；
+- bond/angle 力常数：½k_BT·|Δk| ≤ ε·k（T = 298.15 K，即相对变化 ≤ 2ε/k_BT）；
+- bond/angle 平衡值：½k·Δq⁰² ≤ ε。
+
+k 取记录值（上一次拟合时的值）。原子下标、周期、source 等仍逐位比较。
+``eps_kj=None``（默认）时行为与改动前逐位相同。
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from ffcompiler.ir import ForceFieldIR
+
+# 交替判据的温度（计划 2026-12-04-mvp9 §8 第 2 条）；R 取 CODATA 精确值 8.314462618 J/mol/K
+KT_KJ_MOL = 8.314462618e-3 * 298.15
 
 # term 行只记影响物理的数值字段；meta（拟合诊断等）不属于依赖
 _TORSION_FIELDS = ("i", "j", "k", "l", "periodicity", "phase", "force_constant", "source")
@@ -108,15 +124,65 @@ _LABELS = {
 }
 
 
-def _diff_fields(recorded: dict, current: dict) -> list[str]:
+def harmonic_change_kj(k_old: float, q_old: float, k_new: float, q_new: float) -> float:
+    """谐振项参数变化的能量等效量（kJ/mol）：max(½k_BT·|Δk|/k_old, ½k_old·Δq⁰²)。
+    k_old = 0 时 Δk ≠ 0 记为 inf。"""
+    dk = abs(float(k_new) - float(k_old))
+    if dk == 0.0:
+        dk_term = 0.0
+    elif float(k_old) == 0.0:
+        dk_term = float("inf")
+    else:
+        dk_term = 0.5 * KT_KJ_MOL * dk / abs(float(k_old))
+    return max(dk_term, 0.5 * abs(float(k_old)) * (float(q_new) - float(q_old)) ** 2)
+
+
+def torsion_change_kj(v_old: float, phase_old: float, v_new: float, phase_new: float) -> float:
+    """proper 项 V[1+cos(nφ−δ)] 随 φ 变化部分的最大变化（kJ/mol）：|V'e^{iδ'} − Ve^{iδ}|。"""
+    return float(abs(complex(v_new * math.cos(phase_new), v_new * math.sin(phase_new))
+                     - complex(v_old * math.cos(phase_old), v_old * math.sin(phase_old))))
+
+
+def _rows_within(recorded, current, eps_kj: float, kind: str) -> bool:
+    """逐行比较：整数/字符串字段严格相等，数值字段按 kind 的能量等效判据 ≤ ε。"""
+    if len(recorded) != len(current):
+        return False
+    for old, new in zip(recorded, current):
+        if kind == "torsions":
+            # [i, j, k, l, periodicity, phase, force_constant, source]
+            if (old[:5] != new[:5] or old[7] != new[7]
+                    or torsion_change_kj(old[6], old[5], new[6], new[5]) > eps_kj):
+                return False
+        elif kind == "bonds":
+            # [i, j, r0, k]
+            if old[:2] != new[:2] or harmonic_change_kj(old[3], old[2], new[3], new[2]) > eps_kj:
+                return False
+        elif kind == "angles":
+            # [i, j, k, theta0, force_constant]
+            if old[:3] != new[:3] or harmonic_change_kj(old[4], old[3], new[4], new[3]) > eps_kj:
+                return False
+        else:
+            raise ValueError(kind)
+    return True
+
+
+_EPS_FIELDS = ("torsions", "bonds", "angles")
+
+
+def _diff_fields(recorded: dict, current: dict, eps_kj: float | None = None) -> list[str]:
     changed = []
     for key in sorted(set(recorded) | set(current)):
-        if recorded.get(key) != current.get(key):
-            changed.append(_LABELS.get(key, key))
+        old, new = recorded.get(key), current.get(key)
+        if old == new:
+            continue
+        if (eps_kj is not None and key in _EPS_FIELDS and old is not None and new is not None
+                and _rows_within(old, new, eps_kj, key)):
+            continue
+        changed.append(_LABELS.get(key, key))
     return changed
 
 
-def staleness(ir: ForceFieldIR) -> list[str]:
+def staleness(ir: ForceFieldIR, eps_kj: float | None = None) -> list[str]:
     """过期项清单（空 = 没有过期）。
 
     - bonded 为 global_fit 且记录了 h_fixed_dependency：与当前
@@ -134,7 +200,7 @@ def staleness(ir: ForceFieldIR) -> list[str]:
             items.append("global_fit: H_fixed 依赖未记录（旧版本 IR），需重拟合")
         else:
             # dep = {"inputs": 快照, "hessian": 身份, "fd_step_nm": …}；只比快照
-            for field in _diff_fields(dep["inputs"], h_fixed_snapshot(ir)):
+            for field in _diff_fields(dep["inputs"], h_fixed_snapshot(ir), eps_kj):
                 items.append(f"global_fit: H_fixed 的 {field} 在拟合后已改变")
 
     torsion = ir.provenance.get("torsion") or {}
@@ -145,7 +211,7 @@ def staleness(ir: ForceFieldIR) -> list[str]:
         if dep is None:
             items.append("mlp torsion: MM 扣除依赖未记录（旧版本 IR），需重拟合")
         else:
-            for field in _diff_fields(dep, mm_subtraction_snapshot(ir)):
+            for field in _diff_fields(dep, mm_subtraction_snapshot(ir), eps_kj):
                 items.append(f"mlp torsion: MM 扣除的 {field} 在拟合后已改变")
         protocol = torsion.get("fit_protocol", {})
         if (not isinstance(protocol, dict)

@@ -13,8 +13,13 @@
                               --output ... --outdir D
     ffcompiler global-fit --prmtop P --inpcrd C --sdf S [--ir-in F] [--coords-in G]
                           --hessian-provider gfnff|gfn2|fchk|orca-hess [--hessian-file F]
-                          [--prior mseminario] [--alpha 1e-3] --output ... --outdir D
-    ffcompiler check-staleness --ir-in F
+                          [--prior mseminario] [--alpha 1e-3] [--joint-fit]
+                          [--gradient-weight 4e4] [--q0-bond-limit-nm 0.01]
+                          [--q0-angle-limit-deg 3] [--conformers C] --output ... --outdir D
+    ffcompiler alternate --ir-in F --coords-in G --sdf S --scan-cache D --hessian-provider gfn2
+                         [global-fit 参数] [--charge-method keep] [--max-rounds 3] [--eps-kj 1e-4]
+                         --output ... --outdir D                # MVP-9 交替协议（§6.4.6）
+    ffcompiler check-staleness --ir-in F [--eps-kj E]
     ffcompiler enter ligand.sdf --outdir D [--net-charge N] [--output ...]  # MVP-6 分子入口（§3.1）
     ffcompiler run ligand.sdf --preset fast --output gromacs amber openmm   # §22 单命令（MVP-6；
                             # 字面形式 ffcompiler ligand.sdf --preset fast 亦可，argv 垫片前置 run）
@@ -45,7 +50,7 @@ from ffcompiler.presets import PRESETS
 # §22 字面形式的 argv 垫片用：首 token 是这些名字时按子命令处理，否则视为 SDF 进单命令。
 _SUBCOMMANDS = frozenset({
     "convert", "check-equivalence", "derive-bonded", "derive-torsions", "assign-charges",
-    "global-fit", "check-staleness", "init-config", "check-env", "enter", "run",
+    "global-fit", "alternate", "check-staleness", "init-config", "check-env", "enter", "run",
 })
 
 
@@ -393,24 +398,32 @@ def _do_assign_charges(args: argparse.Namespace) -> int:
     return 0
 
 
-def _do_global_fit(args: argparse.Namespace) -> int:
-    """global_fit 的标准导出路径（C4：先定更新规则，再暴露 CLI）。
-
-    下界命中（n_at_bound > 0，决策 0014 的 k=0 现象）→ 报告与诊断 IR 落盘
-    （``ir_failed_lower_bound.json`` / ``coords_failed_lower_bound.json``，不用
-    标准名）但**不导出三后端**、退出码 1（产物状态明确：report 的 status 字段）；
-    不得静默截成正值或换回 GAFF2。成功 → status=ok + 三后端 + IR + 坐标。
-    """
-    import hashlib
+def _global_fit_inputs(args: argparse.Namespace, *, need_mol: bool = False):
+    """global-fit 与 alternate 共用：加载 IR/坐标，取 x0 Hessian，按需生成参考构象集（MVP-9 §B），
+    组装 global_fit 参数。参数错误返回退出码 int；否则返回 SimpleNamespace。"""
     import json
+    import math
+    from types import SimpleNamespace
 
-    from ffcompiler.bonded.global_fit import global_fit
     from ffcompiler.hessian.gaussian import read_fchk
     from ffcompiler.hessian.xtb import run_xtb_hessian
-    from ffcompiler.ir import coords as ir_coords
-    from ffcompiler.ir import io as ir_io
 
-    ir, positions, _ = _load_ir_positions(args, need_mol=False)
+    n_conformers = getattr(args, "conformers", None)
+    if n_conformers is not None:
+        # MVP-9 §B：多构象需要现算"优化 + Hessian"的 provider 与 RDKit 分子（计划 2026-12-04 §2）
+        if not args.joint_fit:
+            print("error: --conformers 需要 --joint-fit（MVP-9 多构象是联合拟合的扩展）",
+                  file=sys.stderr)
+            return 2
+        if args.hessian_provider not in ("gfnff", "gfn2"):
+            print("error: --conformers 只支持 --hessian-provider gfnff|gfn2（v1 不做外部多构象"
+                  "Hessian 文件输入）", file=sys.stderr)
+            return 2
+        if n_conformers < 1:
+            print("error: --conformers 必须 ≥ 1", file=sys.stderr)
+            return 2
+    ir, positions, mol = _load_ir_positions(
+        args, need_mol=need_mol or n_conformers is not None)
     outdir = Path(args.outdir)
     if args.hessian_provider == "fchk":
         if not args.hessian_file:
@@ -434,17 +447,86 @@ def _do_global_fit(args: argparse.Namespace) -> int:
             method=args.hessian_provider, charge=ir.total_charge,
             workdir=outdir / "xtb",
         )
-    new_ir, hess_positions, report = global_fit(
-        ir, h,
+    conformer_set = None
+    if n_conformers is not None:
+        from ffcompiler.bonded.conformers import generate_conformers
+
+        conformer_set = generate_conformers(
+            ir, mol, h, h0_workdir=outdir / "xtb", n_conformers=n_conformers,
+            workdir=outdir / "conformers", method=args.hessian_provider,
+            charge=ir.total_charge, n_embed=args.conformer_embeds, seed=args.conformer_seed,
+            r_dup_nm=args.r_dup_nm, e_dup_kj=args.e_dup_kj,
+            energy_window_kj=args.energy_window_kj,
+        )
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / "conformers_report.json").write_text(
+            json.dumps(conformer_set.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        h = conformer_set.hessians[0]
+        print(f"conformers: {len(conformer_set.hessians)} selected "
+              f"({conformer_set.params['n_distinct_minima']} distinct minima from "
+              f"{conformer_set.params['n_embedded']} embeds)")
+    fit_kwargs = dict(
         prior_method=args.prior, alpha=args.alpha,
         symmetrize=not args.no_symmetrize,
         linear_angle_policy=args.linear_angles,
         subtract_fixed=not args.no_subtract_fixed,
         input_positions_nm=positions,
+        joint_fit=args.joint_fit,
+        gradient_weight=args.gradient_weight,
+        q0_bond_limit_nm=args.q0_bond_limit_nm,
+        q0_angle_limit_rad=math.radians(args.q0_angle_limit_deg),
+        max_fit_iterations=args.max_fit_iterations,
+        fit_tolerance=args.fit_tolerance,
     )
+    return SimpleNamespace(ir=ir, positions=positions, mol=mol, h=h, outdir=outdir,
+                           n_conformers=n_conformers, conformer_set=conformer_set,
+                           fit_kwargs=fit_kwargs)
+
+
+def _do_global_fit(args: argparse.Namespace) -> int:
+    """global_fit 的标准导出路径（C4：先定更新规则，再暴露 CLI）。
+
+    下界命中（n_at_bound > 0，决策 0014 的 k=0 现象）→ 报告与诊断 IR 落盘
+    （``ir_failed_lower_bound.json`` / ``coords_failed_lower_bound.json``，不用
+    标准名）但**不导出三后端**、退出码 1（产物状态明确：report 的 status 字段）；
+    不得静默截成正值或换回 GAFF2。成功 → status=ok + 三后端 + IR + 坐标。
+    """
+    import hashlib
+    import json
+
+    from ffcompiler.bonded.global_fit import global_fit
+    from ffcompiler.ir import coords as ir_coords
+    from ffcompiler.ir import io as ir_io
+
+    inputs = _global_fit_inputs(args)
+    if isinstance(inputs, int):
+        return inputs
+    ir, h, outdir = inputs.ir, inputs.h, inputs.outdir
+    n_conformers, conformer_set, fit_kwargs = (
+        inputs.n_conformers, inputs.conformer_set, inputs.fit_kwargs)
+    extra_hessians = conformer_set.hessians[1:] if conformer_set is not None else ()
+    new_ir, hess_positions, report = global_fit(
+        ir, h, conformer_hessians=extra_hessians, **fit_kwargs)
     outdir.mkdir(parents=True, exist_ok=True)
+    if extra_hessians:
+        from ffcompiler.validation.conformer_holdout import conformer_holdout
+
+        holdout = conformer_holdout(
+            ir, conformer_set.hessians, new_ir,
+            lambda ir_, h0, confs: global_fit(ir_, h0, conformer_hessians=confs, **fit_kwargs))
+        (outdir / "holdout_report.json").write_text(
+            json.dumps(holdout, ensure_ascii=False, indent=2), encoding="utf-8")
+    not_converged = bool(
+        getattr(report, "joint_fit", False) and not getattr(report, "converged", True)
+    )
+    if report.n_at_bound > 0:
+        status = "failed_lower_bound"
+    elif not_converged:
+        status = "failed_not_converged"
+    else:
+        status = "ok"
     payload = {
-        "status": "ok" if report.n_at_bound == 0 else "failed_lower_bound",
+        "status": status,
         "n_at_bound": report.n_at_bound,
         "alpha": report.alpha,
         "lam": report.lam,
@@ -457,12 +539,42 @@ def _do_global_fit(args: argparse.Namespace) -> int:
         "hessian_positions_sha256": hashlib.sha256(
             np.ascontiguousarray(hess_positions).tobytes()).hexdigest(),
     }
+    if args.joint_fit:
+        payload.update({
+            "joint_fit": report.joint_fit,
+            "solver": report.solver,
+            "gradient_weight": report.gradient_weight,
+            "iterations": report.iterations,
+            "converged": report.converged,
+            "max_force_before_joint": report.max_force_before_joint,
+            "max_force_reduction": report.max_force_reduction,
+            "q0_shift_by_class": report.q0_shift_by_class,
+            "q0_at_bound": report.q0_at_bound,
+            "cond_before": report.cond_before,
+            "cond_after": report.cond_after,
+            "frequency_rmse_before_cm": report.frequency_rmse_before_cm,
+            "frequency_rmse_after_cm": report.frequency_rmse_after_cm,
+            "optimized_geometry_rmsd_nm": report.optimized_geometry_rmsd_nm,
+            "optimized_max_bond_shift_nm": report.optimized_max_bond_shift_nm,
+            "optimized_max_angle_shift_deg": report.optimized_max_angle_shift_deg,
+            "optimized_bond_shift_nm": report.optimized_bond_shift_nm,
+            "optimized_angle_shift_deg": report.optimized_angle_shift_deg,
+            "geometry_optimization_error": report.geometry_optimization_error,
+        })
+    if n_conformers is not None:
+        payload.update({
+            "n_conformers": report.n_conformers,
+            "per_conformer": report.per_conformer,
+        })
     (outdir / "global_fit_report.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     if report.n_at_bound > 0:
         # 诊断产物不用标准名，避免下游把 k=0 的 IR 当成本次完整结果（2026-10-17 验收）
         ir_json = outdir / "ir_failed_lower_bound.json"
         coords_json = outdir / "coords_failed_lower_bound.json"
+    elif not_converged:
+        ir_json = outdir / "ir_failed_not_converged.json"
+        coords_json = outdir / "coords_failed_not_converged.json"
     else:
         ir_json = Path(args.ir_json) if args.ir_json else outdir / "ir.json"
         coords_json = Path(args.coords_json) if args.coords_json else outdir / "coords.json"
@@ -480,6 +592,127 @@ def _do_global_fit(args: argparse.Namespace) -> int:
             "决策 0014 方法局限）；按产物状态约定不导出三后端。"
             "诊断见 global_fit_report.json 与 ir_failed_lower_bound.json", file=sys.stderr)
         return 1
+    if not_converged:
+        print(
+            "error: global_fit 联合拟合未收敛；按产物状态约定不导出三后端。"
+            "诊断见 global_fit_report.json 与 ir_failed_not_converged.json", file=sys.stderr)
+        return 1
+    written = _write_engines(new_ir, hess_positions, outdir, args.output)
+    for kind, path in written.items():
+        print(f"{kind}: {path}")
+    return 0
+
+
+def _add_global_fit_options(parser: argparse.ArgumentParser) -> None:
+    """global-fit 与 alternate 共用的输入与拟合参数（MVP-9 §D 抽出，参数逐字未改）。"""
+    _add_common_inputs(parser)
+    parser.add_argument("--hessian-provider", required=True,
+                        choices=["gfnff", "gfn2", "fchk", "orca-hess", "cp2k-out"])
+    parser.add_argument("--hessian-file", type=Path, default=None)
+    parser.add_argument("--prior", choices=["mseminario", "m2seminario", "drih"],
+                        default="mseminario")
+    parser.add_argument("--alpha", type=float, default=1e-3)
+    parser.add_argument("--no-symmetrize", action="store_true")
+    parser.add_argument("--no-subtract-fixed", action="store_true",
+                        help="不扣 H_fixed（仅供诊断；标准导出必扣）")
+    parser.add_argument("--linear-angles", choices=["error", "library"], default="error")
+    parser.add_argument("--joint-fit", action="store_true",
+                        help="MVP-8：联合拟合 k 与平衡值 q⁰，并匹配 x₀ 处梯度（opt-in）")
+    parser.add_argument("--gradient-weight", type=float, default=4e4,
+                        help="梯度项权重 μ（nm⁻²，Cartesian 均匀权重；默认 4e4）")
+    parser.add_argument("--q0-bond-limit-nm", type=float, default=0.01,
+                        help="q⁰ 相对 q(x₀) 的键长偏移上限（nm，默认 0.01）")
+    parser.add_argument("--q0-angle-limit-deg", type=float, default=3.0,
+                        help="q⁰ 相对 q(x₀) 的键角偏移上限（度，默认 3）")
+    parser.add_argument("--max-fit-iterations", type=int, default=50,
+                        help="联合有界最小二乘的最大函数求值次数（默认 50）")
+    parser.add_argument("--fit-tolerance", type=float, default=1e-8,
+                        help="least_squares 的 ftol/xtol/gtol（默认 1e-8）")
+    parser.add_argument("--conformers", type=int, default=None,
+                        help="MVP-9：参考构象数 C（含 x0；需 --joint-fit 与 gfnff/gfn2；无默认，"
+                             "设计量级 C ≤ 4）")
+    parser.add_argument("--conformer-embeds", type=int, default=10,
+                        help="ETKDG 嵌入数（生成预算，不是判据；默认 10）")
+    parser.add_argument("--conformer-seed", type=int, default=202611,
+                        help="ETKDG 种子（默认 202611，同 MVP-7）")
+    parser.add_argument("--r-dup-nm", type=float, default=0.05,
+                        help="去重：全原子对称感知 RMSD 上限（nm，默认 0.05）")
+    parser.add_argument("--e-dup-kj", type=float, default=1e-7 * 2625.499639479,
+                        help="去重：能量差上限（kJ/mol；默认 = xtb vtight 能量收敛 1e-7 Eh）")
+    parser.add_argument("--energy-window-kj", type=float, default=None,
+                        help="可选能量窗口（kJ/mol，相对最低极小；默认不筛）")
+    parser.add_argument("--output", nargs="+", required=True,
+                        choices=["gromacs", "amber", "openmm"])
+    parser.add_argument("--outdir", required=True, type=Path)
+    parser.add_argument("--ir-json", type=Path, default=None)
+    parser.add_argument("--coords-json", type=Path, default=None)
+
+
+def _do_alternate(args: argparse.Namespace) -> int:
+    """MVP-9 §D：交替协议（设计 §6.4.6）。x0（与多构象）Hessian 只算一次，各轮复用。
+
+    收敛 → 标准名 IR/坐标 + 三引擎，退出 0；不收敛或 global-fit 失败 → 按产物状态约定
+    （用户 2026-12-04 选"沿用产物状态约定"）写 ``ir_<status>.json``、不导出、退出 1。"""
+    import json
+
+    from ffcompiler.alternate import alternate
+    from ffcompiler.ir import coords as ir_coords
+    from ffcompiler.ir import io as ir_io
+
+    if args.max_rounds < 1 or not args.eps_kj > 0.0:
+        print("error: --max-rounds 必须 ≥ 1，--eps-kj 必须为正数", file=sys.stderr)
+        return 2
+    if args.charge_method == "loaded" and not args.charges_file:
+        print("error: --charge-method loaded 需要 --charges-file", file=sys.stderr)
+        return 2
+    inputs = _global_fit_inputs(args, need_mol=True)
+    if isinstance(inputs, int):
+        return inputs
+    outdir = inputs.outdir
+    provider = None
+    if args.charge_method == "loaded":
+        from ffcompiler.charge.loaded import LoadedCharges
+        provider = LoadedCharges(args.charges_file)
+    elif args.charge_method == "am1bcc":
+        from ffcompiler.charge.am1bcc import AM1BCCCharges
+        provider = AM1BCCCharges(outdir / "am1bcc")
+    elif args.charge_method == "nagl":
+        from ffcompiler.charge.nagl import NAGLCharges
+        provider = NAGLCharges()
+    hessians = (inputs.conformer_set.hessians if inputs.conformer_set is not None
+                else (inputs.h,))
+    new_ir, hess_positions, fit_report, report = alternate(
+        inputs.ir, inputs.positions, inputs.mol, hessians,
+        fit_kwargs=inputs.fit_kwargs, scan_cache=args.scan_cache, charge_provider=provider,
+        max_rounds=args.max_rounds, eps_kj=args.eps_kj,
+    )
+    outdir.mkdir(parents=True, exist_ok=True)
+    (outdir / "alternation_report.json").write_text(
+        json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    for row in report.rounds:
+        print(f"round {row['round']}: max change {row['max_change_kj']} kJ/mol "
+              f"{row['max_change_by_kind_kj']}; stale(eps)={len(row['stale_with_eps'])}")
+    ok = report.status == "converged"
+    if ok:
+        ir_json = Path(args.ir_json) if args.ir_json else outdir / "ir.json"
+        coords_json = Path(args.coords_json) if args.coords_json else outdir / "coords.json"
+    else:
+        ir_json = outdir / f"ir_{report.status}.json"
+        coords_json = outdir / f"coords_{report.status}.json"
+    ir_io.to_json(new_ir, ir_json)
+    h0 = hessians[0]
+    ir_coords.to_json(
+        ir_coords.from_positions(hess_positions, new_ir, source=f"hessian:{h0.provider}",
+                                 hessian_method=h0.method),
+        coords_json)
+    print(f"status: {report.status}")
+    print(f"ir: {ir_json}")
+    print(f"coords: {coords_json}")
+    if not ok:
+        print(f"error: 交替协议 {report.status}（{len(report.rounds)}/{report.max_rounds} 轮，"
+              f"ε={report.eps_kj} kJ/mol）；按产物状态约定不导出三后端。"
+              "逐轮逐项残差见 alternation_report.json", file=sys.stderr)
+        return 1
     written = _write_engines(new_ir, hess_positions, outdir, args.output)
     for kind, path in written.items():
         print(f"{kind}: {path}")
@@ -492,7 +725,11 @@ def _do_check_staleness(args: argparse.Namespace) -> int:
     from ffcompiler.ir import io as ir_io
 
     ir = ir_io.from_json(args.ir_in)
-    items = staleness(ir)
+    eps = getattr(args, "eps_kj", None)
+    if eps is not None and not eps > 0.0:
+        print("error: --eps-kj 必须为正数", file=sys.stderr)
+        return 2
+    items = staleness(ir, eps_kj=eps)
     if items:
         for line in items:
             print(f"stale: {line}")
@@ -666,6 +903,9 @@ def _do_run(args: argparse.Namespace) -> int:
         print(f"error: {workdir} 已存在；要覆盖请加 --force", file=sys.stderr)
         return 2
     workdir.mkdir(parents=True, exist_ok=True)
+    if args.alternate_rounds < 0:
+        print("error: --alternate-rounds 必须 ≥ 0", file=sys.stderr)
+        return 2
     for step in ("bonded", "charge", "torsion"):
         (workdir / step).mkdir(exist_ok=True)  # 各步 handler 不都自建目录，先备好
 
@@ -722,6 +962,28 @@ def _do_run(args: argparse.Namespace) -> int:
         steps.append({"step": "derive-torsions", "reference": "auto (decision 0028)", "device": args.device,
                       "step_deg": args.step_deg, "refinement_rounds": args.refinement_rounds})
         cur = workdir / "torsion"
+
+    if args.alternate_rounds > 0:
+        # MVP-9 §D：global-fit 的先验沿用本次 bonded 方法；电荷 entry = 保留（不重跑 provider）
+        rc = _do_alternate(argparse.Namespace(
+            ir_in=cur / "ir.json", coords_in=cur / "coords.json", prmtop=None, inpcrd=None,
+            sdf=args.sdf, hessian_provider=hessian, hessian_file=args.hessian_file,
+            prior=bonded_method, alpha=1e-3, no_symmetrize=False, no_subtract_fixed=False,
+            linear_angles="error", joint_fit=False, gradient_weight=4e4,
+            q0_bond_limit_nm=0.01, q0_angle_limit_deg=3.0, max_fit_iterations=50,
+            fit_tolerance=1e-8, conformers=None, conformer_embeds=10, conformer_seed=202611,
+            r_dup_nm=0.05, e_dup_kj=1e-7 * 2625.499639479, energy_window_kj=None,
+            scan_cache=(workdir / "torsion" / "scans") if torsion == "mlp" else None,
+            charge_method="keep" if charge == "entry" else charge,
+            charges_file=args.charges_file, max_rounds=args.alternate_rounds,
+            eps_kj=args.alternate_eps_kj, output=[], outdir=workdir / "alternate",
+            ir_json=None, coords_json=None))
+        if rc:
+            return rc
+        steps.append({"step": "alternate", "max_rounds": args.alternate_rounds,
+                      "eps_kj": args.alternate_eps_kj, "prior": bonded_method,
+                      "charge_step": "keep" if charge == "entry" else charge})
+        cur = workdir / "alternate"
 
     ir_final = ir_io.from_json(cur / "ir.json")
     bundle = ir_coords.from_json(cur / "coords.json")
@@ -825,27 +1087,29 @@ def main(argv: list[str] | None = None) -> int:
     p_gfit = sub.add_parser(
         "global-fit", help="QMDFF 式全局 Hessian 拟合（MVP-1b；C4 起暴露 CLI）"
     )
-    _add_common_inputs(p_gfit)
-    p_gfit.add_argument("--hessian-provider", required=True,
-                        choices=["gfnff", "gfn2", "fchk", "orca-hess", "cp2k-out"])
-    p_gfit.add_argument("--hessian-file", type=Path, default=None)
-    p_gfit.add_argument("--prior", choices=["mseminario", "m2seminario", "drih"],
-                        default="mseminario")
-    p_gfit.add_argument("--alpha", type=float, default=1e-3)
-    p_gfit.add_argument("--no-symmetrize", action="store_true")
-    p_gfit.add_argument("--no-subtract-fixed", action="store_true",
-                        help="不扣 H_fixed（仅供诊断；标准导出必扣）")
-    p_gfit.add_argument("--linear-angles", choices=["error", "library"], default="error")
-    p_gfit.add_argument("--output", nargs="+", required=True,
-                        choices=["gromacs", "amber", "openmm"])
-    p_gfit.add_argument("--outdir", required=True, type=Path)
-    p_gfit.add_argument("--ir-json", type=Path, default=None)
-    p_gfit.add_argument("--coords-json", type=Path, default=None)
+    _add_global_fit_options(p_gfit)
+
+    p_alt = sub.add_parser(
+        "alternate",
+        help="MVP-9：charge → derive-torsions（缓存重拟合）→ global-fit 交替至收敛（设计 §6.4.6）")
+    _add_global_fit_options(p_alt)
+    p_alt.add_argument("--scan-cache", type=Path, default=None,
+                       help="derive-torsions 的扫描缓存目录（IR 有 MLP 二面角时必需）")
+    p_alt.add_argument("--charge-method", choices=["keep", "am1bcc", "nagl", "loaded"],
+                       default="keep",
+                       help="每轮的电荷步骤（keep = 保留现有电荷，不重跑 provider；默认 keep）")
+    p_alt.add_argument("--charges-file", type=Path, default=None)
+    p_alt.add_argument("--max-rounds", type=int, default=3, help="最多轮数 N（设计 §6.4.6 默认 3）")
+    p_alt.add_argument("--eps-kj", type=float, default=1e-4,
+                       help="组合完成判据 ε（kJ/mol，能量等效；默认 1e-4，用户 2026-12-04 拍板）")
 
     p_stale = sub.add_parser(
         "check-staleness", help="检查拟合依赖（H_fixed / MM 扣除）是否过期（C4）"
     )
     p_stale.add_argument("--ir-in", required=True, type=Path)
+    p_stale.add_argument("--eps-kj", type=float, default=None,
+                         help="交替语境（MVP-9 §6.4.6）：proper/bond/angle 数值差按能量等效 ≤ ε 视为一致"
+                              "（kJ/mol；默认不给 = 严格逐位比较）")
 
     p_init = sub.add_parser("init-config", help="生成外部工具位置配置（不入库），能自动找到的先填上")
     p_init.add_argument("--output", type=Path, default=None,
@@ -882,6 +1146,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--device", default="cpu", help="MACE 设备")
     p_run.add_argument("--step-deg", type=float, default=10.0)
     p_run.add_argument("--refinement-rounds", type=int, choices=range(4), default=0)
+    p_run.add_argument("--alternate-rounds", type=int, default=0,
+                       help="MVP-9：torsion 之后跑 charge→torsions→global-fit 交替至多 N 轮"
+                            "（默认 0 = 不跑，行为不变；设计 §6.4.6 默认 N = 3）")
+    p_run.add_argument("--alternate-eps-kj", type=float, default=1e-4,
+                       help="交替的组合完成判据 ε（kJ/mol，能量等效；默认 1e-4）")
     p_run.add_argument("--net-charge", type=int, default=None,
                        help="净电荷；缺省取 SDF formal charge 总和")
     p_run.add_argument("--name", default=None, help="分子名（缺省 SDF _Name 或文件名）")
@@ -915,6 +1184,8 @@ def main(argv: list[str] | None = None) -> int:
             return _do_assign_charges(args)
         if args.command == "global-fit":
             return _do_global_fit(args)
+        if args.command == "alternate":
+            return _do_alternate(args)
         if args.command == "check-staleness":
             return _do_check_staleness(args)
         if args.command == "init-config":

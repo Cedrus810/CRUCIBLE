@@ -340,6 +340,73 @@ def test_global_fit_cli_ok_then_staleness_after_charge_change(tmp_path: Path) ->
     assert main(["check-staleness", "--ir-in", str(q1 / "ir.json")]) == 1
 
 
+def test_global_fit_cli_joint_fit_report_and_export(tmp_path: Path) -> None:
+    """MVP-8：CLI 联合拟合落盘报告/provenance，并正常导出。"""
+    fchk = tmp_path / "synth.fchk"
+    _write_synthetic_fchk(fchk)
+    out = tmp_path / "joint"
+    assert main([
+        "global-fit", *_ethanol_args(),
+        "--hessian-provider", "fchk", "--hessian-file", str(fchk),
+        "--prior", "mseminario", "--joint-fit", "--output", "openmm", "--outdir", str(out),
+    ]) == 0
+    report = json.loads((out / "global_fit_report.json").read_text())
+    assert report["status"] == "ok"
+    assert report["joint_fit"] is True
+    assert report["solver"] == "bounded_least_squares"
+    assert report["converged"] is True
+    assert report["max_force_before_joint"] is not None
+    assert report["q0_shift_by_class"]
+    fitted = ir_io.from_json(out / "ir.json")
+    assert fitted.provenance["bonded"]["joint_fit"] is True
+    assert fitted.provenance["bonded"]["solver"] == "bounded_least_squares"
+    assert np.isclose(fitted.provenance["bonded"]["q0_angle_limit_rad"], np.radians(3.0))
+    assert (out / "openmm" / "system.xml").is_file()
+
+
+def test_global_fit_cli_not_converged_writes_status_and_skips_engines(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    """联合拟合未收敛：报告 failed_not_converged，写诊断 IR，不导出。"""
+    from types import SimpleNamespace
+    import ffcompiler.bonded.global_fit as gf_mod
+    from ffcompiler.importers import from_amber
+
+    base_ir, positions = from_amber(
+        GAFF2_ETHANOL / "ethanol.prmtop", GAFF2_ETHANOL / "ethanol.inpcrd",
+        GAFF2_ETHANOL / "ethanol.sdf",
+    )
+    report = SimpleNamespace(
+        n_at_bound=0, alpha=1e-3, lam=1.0, cond=1.0,
+        rel_residual_fit=0.1, rel_residual_prior=0.2, scale_by_class={},
+        max_force_at_x0=1.0, subtract_fixed=True,
+        joint_fit=True, solver="bounded_least_squares", gradient_weight=4e4,
+        iterations=50, converged=False, max_force_before_joint=2.0,
+        max_force_reduction=1.0, q0_shift_by_class={"bond(0,1)": 0.001},
+        q0_at_bound=0, cond_before=1.0, cond_after=1.0,
+        frequency_rmse_before_cm=1.0, frequency_rmse_after_cm=1.0,
+        optimized_geometry_rmsd_nm=None, optimized_max_bond_shift_nm=None,
+        optimized_max_angle_shift_deg=None, optimized_bond_shift_nm={},
+        optimized_angle_shift_deg={}, geometry_optimization_error=None,
+    )
+    monkeypatch.setattr(gf_mod, "global_fit", lambda *a, **k: (base_ir, positions, report))
+    out = tmp_path / "out"
+    fchk = tmp_path / "synth.fchk"
+    _write_synthetic_fchk(fchk)
+    rc = main([
+        "global-fit", *_ethanol_args(),
+        "--hessian-provider", "fchk", "--hessian-file", str(fchk),
+        "--joint-fit", "--output", "openmm", "--outdir", str(out),
+    ])
+    assert rc == 1
+    payload = json.loads((out / "global_fit_report.json").read_text())
+    assert payload["status"] == "failed_not_converged"
+    assert (out / "ir_failed_not_converged.json").is_file()
+    assert not (out / "ir.json").exists()
+    assert not (out / "openmm").exists()
+    assert "未收敛" in capsys.readouterr().err
+
+
 def test_global_fit_cli_lower_bound_writes_status_and_skips_engines(
     tmp_path: Path, monkeypatch, capsys,
 ) -> None:
@@ -411,3 +478,95 @@ def test_check_equivalence_ir_in_skips_tleap_leg(tmp_path: Path, monkeypatch, ca
     # Amber 导入模式照常挂 tleap 腿
     assert main(["check-equivalence", *_ethanol_args(), "--workdir", str(tmp_path / "w2")]) == 0
     assert seen["tleap_prmtop"] == GAFF2_ETHANOL / "ethanol.prmtop"
+
+
+def test_global_fit_cli_conformers_argument_checks(tmp_path: Path, capsys) -> None:
+    """MVP-9：--conformers 需要 --joint-fit 与 gfnff/gfn2。"""
+    base = ["global-fit", *_ethanol_args(), "--output", "openmm", "--outdir", str(tmp_path / "o")]
+    assert main([*base, "--hessian-provider", "gfn2", "--conformers", "2"]) == 2
+    assert "--joint-fit" in capsys.readouterr().err
+    fchk = tmp_path / "synth.fchk"
+    _write_synthetic_fchk(fchk)
+    assert main([*base, "--hessian-provider", "fchk", "--hessian-file", str(fchk),
+                 "--joint-fit", "--conformers", "2"]) == 2
+    assert "gfnff|gfn2" in capsys.readouterr().err
+
+
+def test_global_fit_cli_conformers_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    """MVP-9 §A–§C 经 CLI：假 xtb（GAFF2 极小 + FF Hessian）→ 构象集、多构象联合拟合、LOO 报告。"""
+    import ffcompiler.bonded.conformers as conf_mod
+    import ffcompiler.hessian.xtb as xtb_mod
+    from ffcompiler.importers import from_amber
+
+    from tests.unit.test_conformers import FakeXtb
+
+    ir, _ = from_amber(GAFF2_ETHANOL / "ethanol.prmtop", GAFF2_ETHANOL / "ethanol.inpcrd",
+                       GAFF2_ETHANOL / "ethanol.sdf")
+    fake = FakeXtb(ir)
+    monkeypatch.setattr(xtb_mod, "run_xtb_hessian", fake)
+    monkeypatch.setattr(conf_mod, "run_xtb_hessian", fake)
+    out = tmp_path / "multi"
+    rc = main(["global-fit", *_ethanol_args(), "--hessian-provider", "gfn2",
+               "--prior", "mseminario", "--joint-fit", "--conformers", "3",
+               "--output", "openmm", "--outdir", str(out)])
+    assert rc == 0
+    conf = json.loads((out / "conformers_report.json").read_text())
+    assert conf["n_selected"] == 2 and conf["params"]["n_distinct_minima"] == 2
+    report = json.loads((out / "global_fit_report.json").read_text())
+    assert report["status"] == "ok" and report["n_conformers"] == 2
+    assert [row["index"] for row in report["per_conformer"]] == [0, 1]
+    holdout = json.loads((out / "holdout_report.json").read_text())
+    assert holdout["n_conformers"] == 2 and holdout["rows"][0]["loo"]["train_indices"] == [0]
+    fitted = ir_io.from_json(out / "ir.json")
+    assert fitted.provenance["bonded"]["n_conformers"] == 2
+    assert (out / "openmm" / "system.xml").is_file()
+
+
+def _mlp_ethanol_for_alternation(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """mm-self 参考的 derive-torsions（带扫描缓存）+ 合成 fchk：交替协议的最小真实输入。"""
+    tors, cache, fchk = tmp_path / "tors", tmp_path / "scans", tmp_path / "synth.fchk"
+    assert main(["derive-torsions", *_ethanol_args(), "--reference", "mm", "--step-deg", "20",
+                 "--scan-cache", str(cache), "--output", "openmm", "--outdir", str(tors)]) == 0
+    _write_synthetic_fchk(fchk)
+    return tors, cache, fchk
+
+
+def test_alternate_converges_and_exports(tmp_path: Path) -> None:
+    """MVP-9 §D：乙醇 mm-self，普通 global-fit 交替第 3 轮收敛（2026-12-04 实测
+    轮间最大变化 0.41 → 0.081 → 1.6e-6 kJ/mol），ε-staleness 全绿、导出三引擎。"""
+    from ffcompiler.bonded.staleness import staleness
+
+    tors, cache, fchk = _mlp_ethanol_for_alternation(tmp_path)
+    out = tmp_path / "alt"
+    rc = main(["alternate", *_ethanol_args(), "--ir-in", str(tors / "ir.json"),
+               "--coords-in", str(tors / "coords.json"), "--scan-cache", str(cache),
+               "--hessian-provider", "fchk", "--hessian-file", str(fchk),
+               "--output", "openmm", "--outdir", str(out)])
+    assert rc == 0
+    rep = json.loads((out / "alternation_report.json").read_text())
+    assert rep["status"] == "converged" and rep["n_rounds"] == 3
+    assert rep["rounds"][-1]["max_change_kj"] <= 1e-4
+    fitted = ir_io.from_json(out / "ir.json")
+    assert fitted.provenance["alternation"]["status"] == "converged"
+    assert staleness(fitted, eps_kj=1e-4) == []
+    assert staleness(fitted) != []  # 严格比较下最后一轮的 bond 改动仍可见
+    assert (out / "openmm" / "system.xml").is_file()
+    assert main(["check-staleness", "--ir-in", str(out / "ir.json"), "--eps-kj", "1e-4"]) == 0
+
+
+def test_alternate_not_converged_follows_artifact_convention(tmp_path: Path, capsys) -> None:
+    """联合拟合模式第 3 轮仍 4.1e-4 > ε（实测第 4 轮收敛）：N = 3 → not_converged，
+    非标准文件名、不导出、退出 1（用户 2026-12-04 选"沿用产物状态约定"）。"""
+    tors, cache, fchk = _mlp_ethanol_for_alternation(tmp_path)
+    out = tmp_path / "alt"
+    rc = main(["alternate", *_ethanol_args(), "--ir-in", str(tors / "ir.json"),
+               "--coords-in", str(tors / "coords.json"), "--scan-cache", str(cache),
+               "--hessian-provider", "fchk", "--hessian-file", str(fchk), "--joint-fit",
+               "--output", "openmm", "--outdir", str(out)])
+    assert rc == 1
+    assert "not_converged" in capsys.readouterr().err
+    rep = json.loads((out / "alternation_report.json").read_text())
+    assert rep["status"] == "not_converged" and rep["n_rounds"] == 3
+    assert rep["rounds"][-1]["worst_terms"]
+    assert (out / "ir_not_converged.json").is_file() and not (out / "ir.json").exists()
+    assert not (out / "openmm").exists()
