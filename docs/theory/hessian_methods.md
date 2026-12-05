@@ -264,10 +264,10 @@ $$\frac{\partial^2E_t}{\partial x_a\,\partial x_b}
 =k_t\,b_{t,a}b_{t,b}+(q_t-q_t^0)\,k_t\,\frac{\partial^2q_t}{\partial x_a\,\partial x_b}.$$
 
 第一项是 \(k\,\mathbf b^{\mathsf T}\mathbf b\)；第二项在且仅在
-\(q_t(\mathbf x_0)=q_t^0\) 时为零。这就是实现里**平衡值必须取参考几何上的
-\(q_t(\mathbf x_0)\)**（对称化时类内平均）的原因，也是 T22 用例 2 的构造
-能精确恢复的前提。若用别处（如优化后几何）的平衡值，模型对 \(k\) 不再
-线性，拟合偏置且自洽恢复失效。
+\(q_t(\mathbf x_0)=q_t^0\) 时为零。这就是**默认 `global_fit` 平衡值必须取参考
+几何上的 \(q_t(\mathbf x_0)\)**（对称化时类内平均）的原因，也是 T22 用例 2
+的构造能精确恢复的前提。若用别处（如优化后几何）的平衡值，模型对 \(k\) 不再
+线性，拟合偏置且自洽恢复失效。MVP-8 的联合模式显式释放这个限制，见 §5.5。
 
 ### 5.3 设计矩阵与求解
 
@@ -291,7 +291,7 @@ $$\min_{\mathbf s\ge0}\ \|\mathbf y-\mathbf D\mathbf s\|^2+\lambda\|\mathbf s-\m
 \(\begin{pmatrix}\mathbf y\\\sqrt\lambda\,\mathbf 1\end{pmatrix}\)），下界 0，
 用 `scipy.optimize.lsq_linear`。
 
-**为什么是线性最小二乘、不需要 LM**：平衡值 \(q^0\) 不是拟合变量，由
+**默认路径为什么是线性最小二乘、不需要 LM**：平衡值 \(q^0\) 不是拟合变量，由
 参考几何直接给定（\(q^0=q(\mathbf x_0)\)，对称化时类内平均，见 §5.2）；
 未知量只有各等价类的尺度 \(s_c\ge0\)，残差 \(\mathbf y-\mathbf D\mathbf s\) 对
 \(\mathbf s\) 线性。带非负下界的该目标仍是凸问题（线性最小二乘加二次
@@ -308,7 +308,72 @@ $$\min_{\mathbf s\ge0}\ \|\mathbf y-\mathbf D\mathbf s\|^2+\lambda\|\mathbf s-\m
   的相对残差、落在下界的类数、每类 \(s_c\)、拟合后 FF 在 \(\mathbf x_0\) 处
   的最大力。
 
+### 5.5 平衡几何联合拟合（MVP-8，opt-in）
+
+默认 `global_fit` 仍固定 \(q_t^0=q_t(\mathbf x_0)\)。`joint_fit=True` 时，把等价类
+\(c\) 的 \(q_c^0\) 也作为变量，并要求 FF 在 \(\mathbf x_0\) 处平稳：
+
+$$
+\min_{\mathbf s\ge0,\ \mathbf q^0}\quad
+\|\mathbf y-\mathbf D_H(\mathbf q^0)\mathbf s\|_F^2
++\mu\|\mathbf g^{\mathrm{fixed}}+\mathbf D_g(\mathbf q^0)\mathbf s\|_2^2
++\lambda\|\mathbf s-\mathbf 1\|_2^2,
+$$
+
+其中
+
+$$
+\mathbf D_{H,:,c}=k_c^{\mathrm{prior}}\operatorname{vec}
+\sum_{t\in c}\left[\mathbf b_t\mathbf b_t^{\mathsf T}
++(q_t-q_c^0)\mathbf C_t\right],\qquad
+\mathbf D_{g,:,c}=k_c^{\mathrm{prior}}\sum_{t\in c}(q_t-q_c^0)\mathbf b_t,
+$$
+
+\(\mathbf C_t=\partial^2q_t/\partial\mathbf x^2\) 在 \(\mathbf x_0\) 计算，键与角
+都由 Wilson \(B\) 的中心差分得到。键长的 \(\mathbf C_t\) 不为零：
+\(\partial^2r/\partial\mathbf x^2\) 在原子对上的分块为 \(\pm(\mathbf I-\hat{\mathbf u}\hat{\mathbf u}^{\mathsf T})/r\)
+（2026-12-03 修正：初版实现误把它当作零）。梯度权重
+\(\mathbf D=I\)（逐 Cartesian 分量均匀），因此 \(\mu\) 的单位为 nm⁻²。
+
+实现用 `scipy.optimize.least_squares` 直接求解上述有界联合目标，并提供解析
+Jacobian；固定 \(\mathbf q^0\) 时，对 \(\mathbf s\) 的子问题仍是 §5.3 的非负
+线性最小二乘。这样避免交替更新在高梯度权重下收敛缓慢。默认控制值为：
+
+- \(\mu=4\times10^4\) nm⁻²（初始实现值，按乙醇 GFN2 固件校准；不是普适科学默认）；
+- 键长 \(q^0\) 偏移上限 0.01 nm，键角偏移上限 3°；
+- `max_nfev=50`，`ftol=xtol=gtol=1e-8`。
+
+报告增加联合前/后最大力、力下降量、每类 \(q^0\) 偏移、触界类数、联合前/后
+条件数、联合前/后频率 RMSE，以及最终 FF 优化几何相对 \(\mathbf x_0\) 的
+Kabsch RMSD、最大键长/键角偏移。未收敛时 CLI 写
+`ir_failed_not_converged.json`、不导出三引擎并退出 1。
+
+\(\mu=0\) 时跳过 \(q^0\) 更新，参数与默认路径逐位相同。线性角（>175°）在
+\(\theta\ne\theta^0\) 时没有唯一 Cartesian Hessian，`joint_fit=True` 明确拒绝；
+默认 `global_fit` 的既有线性角策略不变。
+
 ---
+
+### 5.6 多构象联合拟合与交替协议（MVP-9，opt-in）
+
+`conformer_hessians` 非空时目标是 §5.5 对构象求和（设计 §6.4.5）：
+
+$$
+\min_{\mathbf s\ge0,\ \mathbf q^0}\ \sum_{c=0}^{C-1}\Bigl[
+\|\mathbf y_c-\mathbf D_{H,c}(\mathbf q^0)\mathbf s\|^2
++\mu\|\mathbf g_c^{\mathrm{fixed}}+\mathbf D_{g,c}(\mathbf q^0)\mathbf s\|^2\Bigr]
++\lambda\|\mathbf s-\mathbf 1\|^2 ,
+$$
+
+\(\mathbf D_{H,c}\)、\(\mathbf D_{g,c}\) 与 §5.5 同式，只是 \(\mathbf b_t\)、\(\mathbf C_t\)、\(q_t\) 在
+\(\mathbf x_c\) 求值；\(\mathbf s\)、\(\mathbf q^0\) 共享。先验 \(k\)、\(q^0\) 初值与边界取自 \(\mathbf x_0\)；
+\(\lambda=\alpha\,\mathrm{tr}(\mathbf D^{\mathsf T}\mathbf D)/n_c\)，\(\mathbf D\) 为各构象 \(k\,\mathbf b\mathbf b^{\mathsf T}\)
+设计矩阵的堆叠。残差按 \([H_0,g_0,H_1,g_1,\dots,\text{prior}]\) 排列，\(C=1\) 时与 §5.5 逐元素相同。
+构象处 \(q_t(\mathbf x_c)\ne q_t^0\)，\((q_t-q^0)\mathbf C_t\) 项使 \(\mu=0\) 时也能确定 \(q^0\)。
+
+交替协议（设计 §6.4.6）的逐项能量等效变化：proper \(V[1+\cos(n\varphi-\delta)]\) 取
+\(|V'e^{i\delta'}-Ve^{i\delta}|\)；bond/angle 取 \(\max(\tfrac12k_BT|\Delta k|/k,\ \tfrac12k\,\Delta q^{0\,2})\)，
+\(T=298.15\) K。全部 ≤ ε 且带 ε 的 check-staleness 全绿即组合完成。
 
 ## 6. 单位约定与各格式换算
 

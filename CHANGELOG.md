@@ -3,6 +3,89 @@
 All notable changes to ffcompiler. Dates are Asia/Tokyo. Decision records live in
 [`docs/decisions/`](docs/decisions/README.md).
 
+## [Unreleased] — MVP-9 multi-conformer joint fit and alternation (2026-12-04)
+
+### Added
+- `bonded/global_fit.py`: `conformer_hessians=` (requires `joint_fit=True`) fits shared k and q⁰
+  over C reference conformers (design §6.4.5); prior, q⁰ start and bounds come from x0; each
+  conformer's H_fixed/g_fixed is evaluated at its own geometry; mixed Hessian sources are
+  rejected. The report gains `n_conformers` and `per_conformer` (max force, frequency RMSE and
+  relative reference/FF energies). With no extra conformers the result is bit-identical to MVP-8.
+- `bonded/conformers.py`: reference conformer set — x0 first; ETKDGv3 embeds (seed 202611,
+  default 10) optimised with the same xtb provider; duplicates = all-atom symmetry-aware RMSD
+  ≤ 0.05 nm and |ΔE| ≤ 1e-7 Eh; ascending energy up to C; failures recorded and skipped;
+  literal-input resume.
+- `validation/conformer_holdout.py`: leave-one-out report (full / single-conformer / LOO
+  frequency RMSE, max force, relative energies, Kendall τ). Numbers only, no pass line.
+- `alternate.py` + CLI `alternate`: charge → cached torsion refit → global-fit for up to N = 3
+  rounds; complete when every term changes by ≤ ε (energy-equivalent, default 1e-4 kJ/mol) and
+  `staleness(ir, eps_kj=ε)` is clean. Non-convergence writes `ir_not_converged.json`, exports
+  nothing and exits 1. `run --alternate-rounds N` (default 0 = unchanged behaviour).
+- `global-fit`: `--conformers`, `--conformer-embeds`, `--conformer-seed`, `--r-dup-nm`,
+  `--e-dup-kj`, `--energy-window-kj`; writes `conformers_report.json` and `holdout_report.json`.
+- `check-staleness --eps-kj`; `staleness(ir, eps_kj=None)` keeps strict comparison by default.
+  Energy-equivalent criteria: proper |V'e^{iδ'} − Ve^{iδ}| (phases are continuous in MLP
+  fits); bond/angle ½k_BT·|Δk|/k and ½k·Δq⁰² at 298.15 K.
+
+### Verified
+- C = 1 bit-identical to the pre-MVP-9 implementation on ethanol GFN2 (joint on/off ×
+  symmetrisation on/off).
+- Real xtb GFN2 ethanol: two minima 6.49 kJ/mol apart; same-minimum energy spread ≤ 6.0e-5
+  kJ/mol (below the 2.6e-4 kJ/mol e_dup).
+- Ethanol alternation (mm-self torsions): plain global-fit converges in round 3; joint fit in
+  round 4 (not converged at the default N = 3).
+- Smoke on the local host with real xtb: derive-torsions → `global-fit --joint-fit
+  --conformers 3` → `alternate` converged in round 3.
+- Non-external regression: 747 passed, 77 deselected (113.98 s).
+
+## [Unreleased] — MVP-8 fix: bond-length second derivative (2026-12-03)
+
+### Fixed
+- `bonded/global_fit.py`: `_coordinate_hessians` treated the bond-length second derivative
+  ∂²r/∂x² as zero; it is ±(I − ûûᵀ)/r per atom pair. Bonds now go through the same Wilson-B
+  central difference as angles, so the joint-fit Hessian model and its q⁰ Jacobian include
+  the bond s·k·Δ·C term. Only `joint_fit=True` is affected; the default path is unchanged.
+
+### Changed
+- `test_joint_fit_recovers_equilibrium_and_reduces_force`: tolerances widened to the
+  finite-difference noise of its `ff_hessian` reference (r₀ error measured 5.0e-10 nm vs
+  3.5e-13 nm with an analytic reference): r₀/q⁰ shift 2e-9 nm, force 2e-6 kJ/mol/nm.
+
+### Verified
+- New test `test_coordinate_hessian_of_bond_is_projector_over_length` (fails before, passes after).
+- Focused `test_global_fit.py` + `test_pipeline_chain.py`: 36 passed; full non-external
+  regression: 728 passed, 77 deselected (198.78 s).
+- Real ethanol GFN2 after the fix: maximum force 191.023747 → 142.531689 kJ/mol/nm; frequency
+  RMSE 118.543773 → 117.596010 cm⁻¹; converged in 8 evaluations, one q⁰ class at its bound.
+  The 2026-12-02 numbers below predate this fix.
+
+## [Unreleased] — MVP-8 equilibrium-geometry joint fit (2026-12-02)
+
+### Added
+- `bonded/global_fit.py`: opt-in `joint_fit=True` fits bounded equilibrium values q⁰ together
+  with force-constant scales and matches the gradient at x₀. The joint objective is solved
+  directly with `scipy.optimize.least_squares` and an analytic Jacobian; the default
+  `global_fit` path remains the original non-negative linear least squares.
+- `global-fit` CLI: `--joint-fit`, `--gradient-weight` (default 4e4 nm⁻², initial
+  implementation value calibrated on the ethanol GFN2 fixture), `--q0-bond-limit-nm`
+  (0.01 nm), `--q0-angle-limit-deg` (3°), `--max-fit-iterations` (maximum least-squares
+  function evaluations, 50), and `--fit-tolerance` (1e-8).
+- Joint-fit reports and provenance: before/after maximum force and force reduction,
+  per-class q⁰ shifts and bound hits, before/after condition numbers, before/after
+  frequency RMSE, optimised-geometry Kabsch RMSD and maximum bond/angle shifts, and the
+  solver name. Non-converged joint fits write `ir_failed_not_converged.json`, export
+  nothing and exit 1. Linear angles (>175°) are explicitly rejected by the joint fit.
+
+### Verified
+- Focused `test_global_fit.py` + `test_pipeline_chain.py`: 35 passed.
+- Full non-external regression: 727 passed, 77 deselected (90.62 s); `py_compile` passed.
+- Default-path comparison against the pre-MVP-8 implementation on ethanol GFN2: IR JSON
+  bit-identical with symmetrization both on and off; all nine legacy report fields equal.
+- Real ethanol GFN2: maximum force 191.023747 → 146.231291 kJ/mol/nm; frequency RMSE
+  118.543773 → 117.405398 cm⁻¹. Eleven non-linear fixtures with legal synthetic harmonic
+  Hessians all reduced maximum force; frequency changes varied by molecule, so μ remains a
+  precision trade-off rather than a universal scientific default.
+
 ## [Unreleased] — Batch 1 code layer, continued: xtb_sp stage and multistart report (2026-11-24)
 
 ### Added
